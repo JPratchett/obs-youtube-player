@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>TikTok LIVE player for OBS</title>
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; background: #000; }
+    video, canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+    video { object-fit: contain; background: transparent; }
+    /* A low-resolution copy of the picture, scaled to cover, so a portrait stream sits on a soft
+       version of itself instead of black bars. Scaled up a little so the blur has no dark edge. */
+    canvas { transform: scale(1.15); filter: blur(28px) brightness(0.55) saturate(1.2); }
+  </style>
+  <script src="mpegts.js"></script>
+</head>
+<body>
+  <script>
+    // TikTok has no embeddable LIVE player, so an OBS Browser source loads this page with
+    // ?flv=<the creator's stream address>&u=tt:<name>&fill=blur|black&muted=0|1, and it plays the
+    // stream with mpegts.js (a copy kept beside this page). It keeps nothing and sends nothing
+    // except fetching that stream. Nothing is ever drawn over the picture, as OBS shows all of it.
+    const params = new URLSearchParams(location.search);
+    const flv = params.get('flv') ?? '';
+    const blurred = params.get('fill') !== 'black';
+    const muted = params.get('muted') === '1';
+    const RETRY_MS = 5000;
+    const FILL_FRAME_MS = 100;
+
+    if (/^https:\/\//.test(flv) && typeof mpegts !== 'undefined' && mpegts.isSupported()) {
+      const video = document.createElement('video');
+      video.muted = muted;
+      video.autoplay = true;
+      video.playsInline = true;
+
+      if (blurred) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 36;
+        document.body.append(canvas);
+        const context = canvas.getContext('2d');
+        // Drawn from the same video element, so the stream is only downloaded once.
+        setInterval(() => {
+          if (video.readyState < 2 || !video.videoWidth) return;
+          const scale = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+          const width = video.videoWidth * scale;
+          const height = video.videoHeight * scale;
+          context.drawImage(video, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+        }, FILL_FRAME_MS);
+      }
+      document.body.append(video);
+
+      let player = null;
+      let retryTimer = null;
+      let lastTime = -1;
+      let lastProgress = Date.now();
+
+      function start() {
+        player = mpegts.createPlayer(
+          { type: 'flv', isLive: true, url: flv },
+          { enableStashBuffer: false, liveBufferLatencyChasing: true, lazyLoad: false },
+        );
+        player.attachMediaElement(video);
+        player.load();
+        Promise.resolve(player.play()).catch(() => {});
+        player.on(mpegts.Events.ERROR, retrySoon);
+        lastProgress = Date.now();
+      }
+
+      // On an error or a stall, the same address is tried again every 5 seconds. An expired address
+      // stays black until the app sends a fresh one.
+      function retrySoon() {
+        if (retryTimer) return;
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          try {
+            player.destroy();
+          } catch {
+            // A broken player is being replaced anyway.
+          }
+          start();
+        }, RETRY_MS);
+      }
+
+      setInterval(() => {
+        if (video.currentTime !== lastTime) {
+          lastTime = video.currentTime;
+          lastProgress = Date.now();
+        } else if (Date.now() - lastProgress > RETRY_MS) {
+          lastProgress = Date.now();
+          retrySoon();
+        }
+      }, 1000);
+
+      start();
+    }
+  </script>
+</body>
+</html>
